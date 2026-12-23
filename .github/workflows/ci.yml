@@ -1,0 +1,100 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # cgo_tests must each report a PASS in the cgo run: they call C built by
+        # the runner's compiler, and a run that quietly built without cgo leaves
+        # them out by build tag and still passes. The variadic one skips on
+        # darwin/arm64, whose ABI ccall cannot make variadic calls on.
+        include:
+          - os: ubuntu-latest # linux/amd64
+            cgo: "1"
+            cgo_tests: TestArgsMatchCompiledC TestCStackAligned TestNarrowResults TestCallbackKeepsRegisters TestVariadicArgsMatchCompiledC
+          - os: ubuntu-24.04-arm # linux/arm64
+            cgo: "1"
+            cgo_tests: TestArgsMatchCompiledC TestCStackAligned TestNarrowResults TestCallbackKeepsRegisters TestVariadicArgsMatchCompiledC
+          - os: macos-latest # darwin/arm64
+            cgo: "1"
+            cgo_tests: TestArgsMatchCompiledC TestCStackAligned TestNarrowResults TestCallbackKeepsRegisters
+          - os: macos-15-intel # darwin/amd64
+            cgo: "1"
+            cgo_tests: TestArgsMatchCompiledC TestCStackAligned TestNarrowResults TestCallbackKeepsRegisters TestVariadicArgsMatchCompiledC
+          - os: windows-latest # windows/amd64
+            cgo: "1"
+            cgo_tests: TestArgsMatchCompiledC TestCStackAligned TestNarrowResults TestCallbackKeepsRegisters TestVariadicArgsMatchCompiledC
+          # windows/arm64: the runner's gcc targets x86-64, so the whole job
+          # runs without cgo.
+          - os: windows-11-arm
+            cgo: "0"
+    env:
+      CGO_ENABLED: ${{ matrix.cgo }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: vet
+        run: go vet ./...
+      - name: test with cgo
+        if: matrix.cgo == '1'
+        env:
+          CGO_TESTS: ${{ matrix.cgo_tests }}
+        run: |
+          [ -n "$CGO_TESTS" ] || { echo "::error::no cgo tests listed"; exit 1; }
+          go test -v ./... 2>&1 | tee cgo.log
+          for test in $CGO_TESTS; do
+            grep -q "^--- PASS: $test (" cgo.log ||
+              { echo "::error::no '--- PASS: $test' with cgo, so it skipped or did not run"; exit 1; }
+          done
+      # The threads, callback and errno tests are what start-up without cgo has
+      # to get right. They skip when they find no C library, so their PASS is
+      # checked too.
+      - name: test without cgo
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go test -v ./... 2>&1 | tee nocgo.log
+          tests="TestCallsFromManyThreads TestCallbackArgs TestResult32"
+          case $RUNNER_OS in
+            Windows) tests="$tests TestLastError" ;;
+            Linux) tests="$tests TestCallbackFromCThreads TestErrno TestSetidThroughC" ;;
+            macOS) tests="$tests TestCallbackFromCThreads TestErrno" ;;
+          esac
+          for test in $tests; do
+            grep -q "^--- PASS: $test (" nocgo.log ||
+              { echo "::error::no '--- PASS: $test' without cgo, so it skipped or did not run"; exit 1; }
+          done
+      - name: test a debugger's build
+        env:
+          CGO_ENABLED: "0"
+        run: go test -gcflags='all=-N -l' .
+
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: install staticcheck
+        run: go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
+      - name: make check
+        run: make check STATICCHECK="$(go env GOPATH)/bin/staticcheck"
